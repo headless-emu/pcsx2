@@ -27,6 +27,7 @@ namespace SPU2
 u64 lClocks = 0;
 
 static bool s_audio_capture_active = false;
+static SPU2::SampleCallback s_sample_callback = nullptr;
 static bool s_psxmode = false;
 static bool s_output_muted = false;
 
@@ -37,6 +38,11 @@ static u32 s_standard_volume = 0;
 static u32 s_fast_forward_volume = 0;
 
 float DCFilterIn[2], DCFilterOut[2];
+
+void SPU2::SetSampleCallback(SampleCallback callback)
+{
+	s_sample_callback = callback;
+}
 
 u32 SPU2::GetConsoleSampleRate()
 {
@@ -528,6 +534,9 @@ __forceinline void spu2Output(StereoOut32 out)
 	if (s_current_chunk_pos == s_current_chunk.size())
 	{
 		s_current_chunk_pos = 0;
+
+		if (s_sample_callback) [[unlikely]]
+			s_sample_callback(s_current_chunk.data(), static_cast<u32>(s_current_chunk.size()));
 
 		s_output_stream->WriteChunk(s_current_chunk.data());
 

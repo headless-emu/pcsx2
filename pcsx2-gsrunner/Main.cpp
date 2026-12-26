@@ -58,6 +58,7 @@
 
 namespace GSRunner
 {
+	int RunHeadless(const VMBootParameters& params);
 	static void InitializeConsole();
 	static bool InitializeConfig();
 	static void SettingsOverride();
@@ -79,6 +80,7 @@ static std::string s_output_prefix;
 static s32 s_loop_count = 1;
 static std::optional<bool> s_use_window;
 static bool s_no_console = false;
+static bool s_headless = false;
 static bool s_perf_enable = false;
 
 // Owned by the GS thread.
@@ -90,6 +92,12 @@ bool GSRunner::InitializeConfig()
 	EmuFolders::SetAppRoot();
 	if (!EmuFolders::SetResourcesDirectory() || !EmuFolders::SetDataDirectory(nullptr))
 		return false;
+
+	if (s_headless && EmuFolders::DataRoot != Path::RealPath(Path::Combine(EmuConfig.CustomDataPath, "PCSX2")))
+	{
+		std::fprintf(stderr, "Headless sessions require a runner directory without portable.ini or portable.txt.\n");
+		return false;
+	}
 
 	CrashHandler::SetWriteDirectory(EmuFolders::DataRoot);
 
@@ -365,12 +373,12 @@ void Host::OnAchievementsRefreshed()
 
 bool Host::InBatchMode()
 {
-	return false;
+	return s_headless;
 }
 
 bool Host::InNoGUIMode()
 {
-	return false;
+	return s_headless;
 }
 
 bool Host::ShouldPreferHostFileSelector()
@@ -421,6 +429,7 @@ static void PrintCommandLineHelp(const char* progname)
 {
 	PrintCommandLineVersion();
 	std::fprintf(stderr, "Usage: %s [parameters] [--] [filename]\n", progname);
+	std::fprintf(stderr, "       %s -headless <data parent> [game] (binary stdin/stdout, see headless.py)\n", progname);
 	std::fprintf(stderr, "\n");
 	std::fprintf(stderr, "  -help: Displays this information and exits.\n");
 	std::fprintf(stderr, "  -version: Displays version information and exits.\n");
@@ -876,15 +885,47 @@ static void CPUThreadMain(VMBootParameters* params, std::atomic<int>* ret)
 int main(int argc, char* argv[])
 {
 	CrashHandler::Install();
-	GSRunner::InitializeConsole();
+	s_headless = argc > 1 && !std::strcmp(argv[1], "-headless");
+	if (s_headless)
+	{
+		if (argc != 3 && argc != 4)
+		{
+			PrintCommandLineHelp(argv[0]);
+			return EXIT_FAILURE;
+		}
+		s_no_console = true;
+		EmuConfig.CustomDataPath = Path::ToNativePath(argv[2]);
+		if (!FileSystem::DirectoryExists(EmuConfig.CustomDataPath.c_str()))
+		{
+			std::fprintf(stderr, "Headless data parent directory does not exist.\n");
+			return EXIT_FAILURE;
+		}
+	}
+	else
+	{
+		GSRunner::InitializeConsole();
+	}
 
 	if (!GSRunner::InitializeConfig())
 	{
+		if (s_headless)
+			std::fprintf(stderr, "Cannot initialize PCSX2. Check the resources directory and data path.\n");
 		Console.Error("Failed to initialize config.");
 		return EXIT_FAILURE;
 	}
 
 	VMBootParameters params;
+	if (s_headless)
+	{
+		if (argc == 4)
+			params.filename = Path::ToNativePath(argv[3]);
+		params.fast_boot = !params.filename.empty();
+		params.start_unlimited = true;
+		GSRunner::SettingsOverride();
+		s_settings_interface.SetStringValue("SPU2/Output", "Backend", "Null");
+		return GSRunner::RunHeadless(params);
+	}
+
 	if (!GSRunner::ParseCommandLineArgs(argc, argv, params))
 		return EXIT_FAILURE;
 
@@ -909,6 +950,9 @@ int main(int argc, char* argv[])
 
 void Host::PumpMessagesOnCPUThread()
 {
+	if (s_headless)
+		return;
+
 	// update GS thread copy of frame number
 	MTGS::RunOnGSThread([frame_number = GSDumpReplayer::GetFrameNumber()]() { s_dump_frame_number = frame_number; });
 	MTGS::RunOnGSThread([loop_number = GSDumpReplayer::GetLoopCount()]() { s_loop_number = loop_number; });

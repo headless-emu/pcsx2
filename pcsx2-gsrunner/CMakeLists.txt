@@ -7,6 +7,7 @@ else()
 endif()
 
 target_sources(pcsx2-gsrunner PRIVATE
+	Headless.cpp
 	Main.cpp
 )
 

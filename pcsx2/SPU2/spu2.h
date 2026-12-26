@@ -63,6 +63,10 @@ u32 GetConsoleSampleRate();
 /// Tells SPU2 to forward audio packets to GSCapture.
 void SetAudioCaptureActive(bool active);
 bool IsAudioCaptureActive();
+
+/// CPU thread only. Receives interleaved stereo samples before host time stretching.
+using SampleCallback = void (*)(const float* samples, u32 sample_count);
+void SetSampleCallback(SampleCallback callback);
 } // namespace SPU2
 
 void SPU2write(u32 mem, u16 value);
