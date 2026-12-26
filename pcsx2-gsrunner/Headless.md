@@ -3,7 +3,7 @@
 Run the Python client from this directory. It needs Python 3.10 or newer and Pillow.
 The client launches the runner with Windows `CREATE_NO_WINDOW`, creates a temporary
 PCSX2 profile with a copy of the selected BIOS and its companion files, and
-removes it on exit. Memory cards and speaker output are disabled. The renderer
+removes it on exit. Memory cards and PINE are opt-in. Speaker output is disabled. The renderer
 still needs a working graphics device.
 
 ## One capture
@@ -38,6 +38,80 @@ video starts), signed 16-bit little-endian interleaved stereo PCM, and its
 sample rate in Hz. The mixer sends blocks of 64 stereo frames. A partial block
 carries over into the next step. A step can return empty audio during startup.
 
+## Checkpoints and persistent storage
+
+```python
+from headless import Session
+
+with Session(bios, game_path, storage="profile", pine_port=28011) as game:
+    game.step(540)
+    game.save_state("before_boss.p2s")
+    game.save_state(2)
+    game.step(30, "cross")
+    game.load_state("before_boss.p2s")
+    game.load_state(2)
+    game.reset()
+    game.reboot()
+```
+
+File saves are synchronous. A path outside the temporary profile persists
+across sessions. Use the same game and a compatible PCSX2 build to restore it.
+Numbered slots (0–255) follow PCSX2's game serial and CRC naming. Wait for
+the game to boot before using them. A restore returns the VM to a paused state.
+PCSX2 can reset the VM if loading a damaged state file fails.
+
+With `storage`, PCSX2 uses `memcards/Mcd001.ps2` for player one and `sstates`
+for slots under that directory. PCSX2 creates a new 8 MiB card when needed.
+Format a new card in the game or BIOS. Use a separate directory per active
+session. Without `storage`, numbered slots expire when the process exits.
+`reset()` resets the VM in place. `reboot()` launches a fresh process, which
+clears debugger stops and closes PINE connections.
+
+Set `pine_port` to enable the native PINE server. On Windows connect to
+`127.0.0.1` on that port. Requests run on the CPU thread between pipe
+commands, so a request can wait for a frame batch to finish. The CLI accepts
+`--storage` and `--pine-port` as well.
+
+## Debugging
+
+```python
+with Session(bios, game_path) as game:
+    game.step(540)
+    registers = game.get_registers()
+    pc = registers["pc"]
+    print(game.disassemble(pc, 5))
+    original = game.read_memory(0x00300000, 4)
+    game.write_memory(0x00300000, original)
+    game.set_breakpoint(pc)
+    print(game.run_until_breakpoint(max_frames=60))
+    game.remove_breakpoint(pc)
+    print(game.step_instruction())
+    print(game.trace(8))
+    game.set_watchpoint(0x00300000, 4, access="write")
+    print(game.run_until_breakpoint(30))
+    game.remove_watchpoint(0x00300000, 4)
+    game.clear_breakpoints()
+```
+
+Select `cpu="ee"` (default) or `cpu="iop"` on memory, register, disassembly,
+breakpoint, watchpoint, step and trace calls. Memory transfers and watchpoints
+use physical main RAM offsets, normally 32 MiB for EE and 2 MiB for IOP.
+Transfers are limited to 32 MiB. Register values are unsigned bit patterns.
+EE groups are `gpr`, `cp0`, `fpr`, `fcr`, `vu0f`, `vu0i` and `gs`. IOP exposes
+`gpr`. Disassembly takes an aligned CPU address and 1–4096 instructions.
+
+Watchpoints use `read`, `write` or `both` with PCSX2's recompilers.
+`clear_breakpoints()` clears all breakpoints and watchpoints on both CPUs.
+`run_until_breakpoint()` keeps the previous pad state for up to 600 frames.
+It returns both PCs and a stop reason. The reason `frames` means the frame
+budget elapsed. A watchpoint reports the watched address and size. Call
+`status()` to inspect the latest stop, including after an interrupted `step()`.
+
+Instruction stepping follows PCSX2's step-into behavior. A branch and its
+delay slot form one step. If the predicted target is unreachable, the step
+raises after two frames. `trace(n)` collects up to 4096 disassembly lines by
+stepping and stops early on a breakpoint or watchpoint.
+
 ## Windows build
 
 Use an x64 MSVC developer shell with CMake, Ninja, and PCSX2's Windows
@@ -56,7 +130,7 @@ in a directory free of PCSX2 portable mode markers.
 
 ## Binary protocol
 
-Launch `pcsx2-gsrunner -headless <data-parent> [game]` with redirected pipes.
+Launch `pcsx2-gsrunner -headless <data-parent> [-storage <absolute-dir>] [-pine <slot>] [game]` with redirected pipes.
 Put the BIOS under `<data-parent>/PCSX2/bios`. The runner sends the four
 bytes `50 53 32 01` after boot. All integers use little-endian byte order.
 
@@ -67,3 +141,10 @@ bytes `50 53 32 01` after boot. All integers use little-endian byte order.
 * Read width × height × 4 bytes of RGBA pixels followed by sample count × 2
   bytes of PCM. Read the entire response before issuing the next request.
 * Close stdin to shut the VM down. Boot errors go to stderr.
+
+Control packets reserve frame count `0xffff`. Python's struct layout
+`<HBBIII` encodes that marker, command ID (see `_Command`), CPU (1 EE, 2 IOP),
+address or slot, count, and payload length. The payload follows immediately.
+The response uses `<II` for status (0 success, 1 error) and byte length, then
+that many bytes of response data or UTF-8 error text. See `Session._control`
+and the public methods for each command's arguments and response format.

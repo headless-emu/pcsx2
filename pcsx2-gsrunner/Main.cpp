@@ -58,7 +58,9 @@
 
 namespace GSRunner
 {
-	int RunHeadless(const VMBootParameters& params);
+	int RunHeadless(const VMBootParameters& params, int pine_slot, bool cards);
+	void DispatchHeadless(std::function<void()> function, bool block);
+	void ResetDebugStop(std::string reason);
 	static void InitializeConsole();
 	static bool InitializeConfig();
 	static void SettingsOverride();
@@ -294,6 +296,8 @@ void Host::OnSaveStateLoading(const std::string_view filename)
 
 void Host::OnSaveStateLoaded(const std::string_view filename, bool was_successful)
 {
+	if (s_headless && was_successful)
+		GSRunner::ResetDebugStop("load");
 }
 
 void Host::OnSaveStateSaved(const std::string_view filename)
@@ -302,6 +306,8 @@ void Host::OnSaveStateSaved(const std::string_view filename)
 
 void Host::RunOnCPUThread(std::function<void()> function, bool block /* = false */)
 {
+	if (s_headless)
+		return GSRunner::DispatchHeadless(std::move(function), block);
 	pxFailRel("Not implemented");
 }
 
@@ -429,7 +435,7 @@ static void PrintCommandLineHelp(const char* progname)
 {
 	PrintCommandLineVersion();
 	std::fprintf(stderr, "Usage: %s [parameters] [--] [filename]\n", progname);
-	std::fprintf(stderr, "       %s -headless <data parent> [game] (binary stdin/stdout, see headless.py)\n", progname);
+	std::fprintf(stderr, "       %s -headless <data parent> [-storage <dir>] [-pine <slot>] [game] (see headless.py)\n", progname);
 	std::fprintf(stderr, "\n");
 	std::fprintf(stderr, "  -help: Displays this information and exits.\n");
 	std::fprintf(stderr, "  -version: Displays version information and exits.\n");
@@ -888,7 +894,7 @@ int main(int argc, char* argv[])
 	s_headless = argc > 1 && !std::strcmp(argv[1], "-headless");
 	if (s_headless)
 	{
-		if (argc != 3 && argc != 4)
+		if (argc < 3)
 		{
 			PrintCommandLineHelp(argv[0]);
 			return EXIT_FAILURE;
@@ -917,13 +923,48 @@ int main(int argc, char* argv[])
 	VMBootParameters params;
 	if (s_headless)
 	{
-		if (argc == 4)
-			params.filename = Path::ToNativePath(argv[3]);
+		int pine_slot = 0;
+		std::string storage;
+		for (int i = 3; i < argc; i++)
+		{
+			if (!std::strcmp(argv[i], "-storage") && i + 1 < argc)
+			{
+				storage = Path::ToNativePath(argv[++i]);
+				if (!Path::IsAbsolute(storage) || !FileSystem::DirectoryExists(storage.c_str()))
+				{
+					std::fprintf(stderr, "Storage must be an existing absolute directory.\n");
+					return EXIT_FAILURE;
+				}
+			}
+			else if (!std::strcmp(argv[i], "-pine") && i + 1 < argc)
+			{
+				pine_slot = StringUtil::FromChars<int>(argv[++i]).value_or(0);
+				if (pine_slot < 1 || pine_slot > 65535)
+					return EXIT_FAILURE;
+			}
+			else if (argv[i][0] != '-' && params.filename.empty())
+				params.filename = Path::ToNativePath(argv[i]);
+			else
+			{
+				PrintCommandLineHelp(argv[0]);
+				return EXIT_FAILURE;
+			}
+		}
 		params.fast_boot = !params.filename.empty();
 		params.start_unlimited = true;
 		GSRunner::SettingsOverride();
 		s_settings_interface.SetStringValue("SPU2/Output", "Backend", "Null");
-		return GSRunner::RunHeadless(params);
+		if (!storage.empty())
+		{
+			s_settings_interface.SetStringValue("Folders", "MemoryCards", Path::Combine(storage, "memcards").c_str());
+			s_settings_interface.SetStringValue("Folders", "Savestates", Path::Combine(storage, "sstates").c_str());
+			s_settings_interface.SetStringValue("MemoryCards", "Slot1_Filename", "Mcd001.ps2");
+			s_settings_interface.SetBoolValue("MemoryCards", "Slot1_Enable", true);
+			EmuFolders::LoadConfig(s_settings_interface);
+			if (!EmuFolders::EnsureFoldersExist())
+				return EXIT_FAILURE;
+		}
+		return GSRunner::RunHeadless(params, pine_slot, !storage.empty());
 	}
 
 	if (!GSRunner::ParseCommandLineArgs(argc, argv, params))

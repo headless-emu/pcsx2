@@ -17,6 +17,6 @@ namespace PINEServer
 	bool IsInitialized();
 	int GetSlot();
 
-	bool Initialize(int slot = PINE_DEFAULT_SLOT);
+	bool Initialize(int slot = PINE_DEFAULT_SLOT, bool on_cpu_thread = false);
 	void Deinitialize();
 } // namespace PINEServer

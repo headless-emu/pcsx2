@@ -92,6 +92,7 @@ namespace PINEServer
 {
 	static std::thread s_thread;
 	static int s_slot;
+	static bool s_on_cpu_thread;
 
 #ifdef _WIN32
 	// windows claim to have support for AF_UNIX sockets but that is a blatant lie,
@@ -260,8 +261,9 @@ namespace PINEServer
 	}
 } // namespace PINEServer
 
-bool PINEServer::Initialize(int slot)
+bool PINEServer::Initialize(int slot, bool on_cpu_thread)
 {
+	s_on_cpu_thread = on_cpu_thread;
 	s_end.store(false, std::memory_order_release);
 	s_slot = slot;
 
@@ -462,7 +464,7 @@ void PINEServer::ClientLoop()
 				}
 			}
 		}
-		PINEServer::IPCBuffer res;
+		PINEServer::IPCBuffer res = {};
 
 		// we remove 4 bytes to get the message size out of the IPC command
 		// size in ParseCommand.
@@ -471,7 +473,17 @@ void PINEServer::ClientLoop()
 		// disconnects
 		if (receive_length != 0)
 		{
-			res = ParseCommand(ipc_buffer_span.subspan(4), s_ret_buffer, (u32)end_length - 4);
+			// A headless client can be stepping, restoring a state or inspecting RAM.
+			// Serialize the whole packet with those operations, including memory reads.
+			auto parse = [&] {
+				res = ParseCommand(ipc_buffer_span.subspan(4), s_ret_buffer, (u32)end_length - 4);
+			};
+			if (s_on_cpu_thread)
+				Host::RunOnCPUThread(parse, true);
+			else
+				parse();
+			if (res.size == 0)
+				return;
 
 			// if we cannot send back our answer restart the socket
 			if (write_portable(s_msgsock, res.buffer.data(), res.size) < 0)
@@ -644,11 +656,22 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
 					goto error;
 				if (!SafetyChecks(buf_cnt, 1, ret_cnt, 0, buf_size)) [[unlikely]]
 					goto error;
-				Host::RunOnCPUThread([slot = FromSpan<u8>(buf, buf_cnt)] {
-					VMManager::SaveStateToSlot(slot, true, [slot](const std::string& error) {
-						SaveState_ReportSaveErrorOSD(error, slot);
+				const u8 slot = FromSpan<u8>(buf, buf_cnt);
+				if (s_on_cpu_thread)
+				{
+					bool failed = false;
+					VMManager::SaveStateToSlot(slot, false, [&](const std::string&) { failed = true; });
+					if (failed)
+						goto error;
+				}
+				else
+				{
+					Host::RunOnCPUThread([slot] {
+						VMManager::SaveStateToSlot(slot, true, [slot](const std::string& error) {
+							SaveState_ReportSaveErrorOSD(error, slot);
+						});
 					});
-				});
+				}
 				buf_cnt += 1;
 				break;
 			}
@@ -658,11 +681,20 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
 					goto error;
 				if (!SafetyChecks(buf_cnt, 1, ret_cnt, 0, buf_size)) [[unlikely]]
 					goto error;
-				Host::RunOnCPUThread([slot = FromSpan<u8>(buf, buf_cnt)] {
-					Error state_error;
-					if (!VMManager::LoadStateFromSlot(slot, false, &state_error))
-						SaveState_ReportLoadErrorOSD(state_error.GetDescription(), slot, false);
-				});
+				const u8 slot = FromSpan<u8>(buf, buf_cnt);
+				if (s_on_cpu_thread)
+				{
+					if (!VMManager::LoadStateFromSlot(slot))
+						goto error;
+				}
+				else
+				{
+					Host::RunOnCPUThread([slot] {
+						Error state_error;
+						if (!VMManager::LoadStateFromSlot(slot, false, &state_error))
+							SaveState_ReportLoadErrorOSD(state_error.GetDescription(), slot, false);
+					});
+				}
 				buf_cnt += 1;
 				break;
 			}
